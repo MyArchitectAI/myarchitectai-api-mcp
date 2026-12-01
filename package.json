@@ -1,6 +1,6 @@
 {
   "name": "@myarchitectai/mcp",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Model Context Protocol (MCP) server for the MyArchitectAI API — rendering, editing, textures, atmosphere, animation, prompts, 4K/8K upscaling and balance.",
   "type": "module",
   "license": "MIT",
