@@ -1,5 +1,11 @@
 # @myarchitectai/mcp
 
+## 1.3.0
+
+### Minor Changes
+
+- 84c0df6: Add an optional `outputFormat` input to the `set_atmosphere` and `change_textures` tools: `webp` (default), `jpg` or `png`.
+
 ## 1.2.0
 
 ### Minor Changes
