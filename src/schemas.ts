@@ -18,6 +18,8 @@ const textToImageFormat = z
   .enum(['png', 'jpg', 'webp'])
   .describe('Output image format: png, jpg, or webp (avif is not supported for text-to-image).');
 
+const editFormat = textToImageFormat.optional().describe('Output image format. Defaults to webp if omitted.');
+
 const prompt = z.string();
 const negativePrompt = z
   .string()
@@ -111,6 +113,7 @@ export const changeTexturesSchema = z.object({
   mask: z.string().min(1).describe('Mask URL or base64 image: white marks surfaces to change; black preserves them.'),
   referenceImage: styleTransferShape.referenceImage.optional(),
   prompt: prompt.optional().describe('Desired texture; provide exactly one of prompt or referenceImage.'),
+  outputFormat: editFormat,
 }).refine(
   (args) => (args.prompt !== undefined) !== (args.referenceImage !== undefined),
   { message: 'Provide exactly one of prompt or referenceImage.' },
@@ -123,6 +126,7 @@ export const setAtmosphereSchema = z.object({
   timeOfDay: z.enum(['early_morning', 'midday', 'overcast_day', 'golden_hour', 'sunset', 'blue_hour', 'night', 'starry_night', 'northern_lights', 'southern_lights']).optional(),
   season: z.enum(['spring', 'summer', 'autumn', 'winter']).optional(),
   weather: z.enum(['clear', 'overcast', 'rain', 'fog', 'snow']).optional(),
+  outputFormat: editFormat,
 }).superRefine((args, ctx) => {
   const hasExterior = args.timeOfDay !== undefined || args.season !== undefined || args.weather !== undefined;
   if (args.sceneType === 'interior' && (args.lighting === undefined || hasExterior)) {

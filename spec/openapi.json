@@ -2,7 +2,7 @@
   "openapi": "3.0.1",
   "info": {
     "title": "MyArchitectAI API",
-    "description": "AI rendering API for architecture and interior design. Create photorealistic renderings, transfer styles between images, edit images with natural language, upscale images up to 8K, turn static renders into animations, and more. Rendering images in 13s, editing images in 1-3s, animating renders in 60-90s. Best practices [here](https://www.myarchitectai.com/rendering-tutorials).\n\n## Rate limits\n\nEach API key is limited to **5 requests per second** with a burst allowance of **20 requests**. Requests over the limit are rejected with HTTP `429` and the body `{\"error\":\"Too Many Requests\"}`. Rejected requests are never charged.\n\nBuild a fallback into your integration: on a `429`, retry with exponential backoff and jitter (e.g. wait 1s, then 2s, 4s, up to a few attempts) instead of failing or retrying immediately.\n\n## Error handling\n\n**Check the response body, not just the status code.** Generation endpoints run behind a streamed response so the connection stays open for long jobs, which means the HTTP status is committed before the job finishes. A job that fails *during* generation therefore still returns `200`, with an error body instead of a result.\n\nTreat a `200` as successful only if the body contains an `output` key. If it contains `error`, inspect the optional `code` and the final `cost` and `balance`. Always include `requestId` when contacting support.\n\n- `CONTENT_POLICY_VIOLATION`: `error` is `Request blocked by content policy`. The charge is retained; no automatic refund is issued. Contact support with `requestId` if you believe the block was a mistake.\n- `SAFETY_CHECK_UNAVAILABLE`: `error` is `Content safety check unavailable`. This failure follows the automatic refund path, as do ordinary generation failures. A completed refund returns `cost: 0` and restores `balance`.\n\nNever automatically retry either safety error or send the same request to another provider. A caller may explicitly retry a safety-check outage later. Safety codes take precedence over generic HTTP retry rules.\n\nFailures that happen *before* generation starts (authentication, insufficient funds, rate limits) are returned with their real status codes and never reach the streamed path.\n\n## Request size\n\nRequest bodies are capped at **10 MB**. Oversized requests are rejected with HTTP `413` and a **plain-text** body (`HTTP content length exceeded 10485760 bytes.`) — this one is not JSON and carries neither `error` nor `message`, because it is rejected before the JSON error shape is applied. Base64-encoding inflates an image by roughly 33%, so prefer passing a URL over inline base64 for large sources.",
+    "description": "AI rendering API for architecture and interior design. Create photorealistic renderings, transfer styles between images, edit images with natural language, upscale images up to 8K, turn static renders into animations, and more. Rendering images in 13s, editing images in 1-3s, animating renders in about 15s (Fast) or 60-90s (Standard). Best practices [here](https://www.myarchitectai.com/rendering-tutorials).\n\n## Rate limits\n\nEach API key is limited to **5 requests per second** with a burst allowance of **20 requests**. Requests over the limit are rejected with HTTP `429` and the body `{\"error\":\"Too Many Requests\"}`. Rejected requests are never charged.\n\nBuild a fallback into your integration: on a `429`, retry with exponential backoff and jitter (e.g. wait 1s, then 2s, 4s, up to a few attempts) instead of failing or retrying immediately.\n\n## Error handling\n\n**Check the response body, not just the status code.** Generation endpoints run behind a streamed response so the connection stays open for long jobs, which means the HTTP status is committed before the job finishes. A job that fails *during* generation therefore still returns `200`, with an error body instead of a result.\n\nTreat a `200` as successful only if the body contains an `output` key. If it contains `error`, inspect the optional `code` and the final `cost` and `balance`. Always include `requestId` when contacting support.\n\n- `CONTENT_POLICY_VIOLATION`: `error` is `Request blocked by content policy`. The charge is retained; no automatic refund is issued. Contact support with `requestId` if you believe the block was a mistake.\n- `SAFETY_CHECK_UNAVAILABLE`: `error` is `Content safety check unavailable`. This failure follows the automatic refund path, as do ordinary generation failures. A completed refund returns `cost: 0` and restores `balance`.\n\nNever automatically retry either safety error or send the same request to another provider. A caller may explicitly retry a safety-check outage later. Safety codes take precedence over generic HTTP retry rules.\n\nFailures that happen *before* generation starts (authentication, insufficient funds, rate limits) are returned with their real status codes and never reach the streamed path.\n\n## Request size\n\nRequest bodies are capped at **10 MB**. Oversized requests are rejected with HTTP `413` and a **plain-text** body (`HTTP content length exceeded 10485760 bytes.`) — this one is not JSON and carries neither `error` nor `message`, because it is rejected before the JSON error shape is applied. Base64-encoding inflates an image by roughly 33%, so prefer passing a URL over inline base64 for large sources.",
     "version": "1.0.0",
     "contact": {
       "name": "MyArchitectAI",
@@ -1095,6 +1095,16 @@
               "referenceImage": {
                 "type": "string",
                 "description": "Reference image showing the desired texture. Either a public HTTPS URL reachable by MyArchitectAI, or an inline `data:image/<mime>;base64,<payload>` URI for local files. Mutually exclusive with prompt."
+              },
+              "outputFormat": {
+                "type": "string",
+                "enum": [
+                  "webp",
+                  "jpg",
+                  "png"
+                ],
+                "default": "webp",
+                "description": "Output image format. Defaults to webp if omitted."
               }
             }
           },
@@ -1118,6 +1128,16 @@
               "prompt": {
                 "type": "string",
                 "description": "Natural-language description of the desired texture. Mutually exclusive with referenceImage."
+              },
+              "outputFormat": {
+                "type": "string",
+                "enum": [
+                  "webp",
+                  "jpg",
+                  "png"
+                ],
+                "default": "webp",
+                "description": "Output image format. Defaults to webp if omitted."
               }
             }
           }
@@ -1156,6 +1176,16 @@
                   "dimmed_mood"
                 ],
                 "description": "Interior lighting mood to apply. Interior mode only."
+              },
+              "outputFormat": {
+                "type": "string",
+                "enum": [
+                  "webp",
+                  "jpg",
+                  "png"
+                ],
+                "default": "webp",
+                "description": "Output image format. Defaults to webp if omitted."
               }
             }
           },
@@ -1231,6 +1261,16 @@
                   "snow"
                 ],
                 "description": "Weather to render. Exterior mode only; at least one of timeOfDay, season, or weather is required."
+              },
+              "outputFormat": {
+                "type": "string",
+                "enum": [
+                  "webp",
+                  "jpg",
+                  "png"
+                ],
+                "default": "webp",
+                "description": "Output image format. Defaults to webp if omitted."
               }
             }
           }
@@ -1262,7 +1302,7 @@
               "fast"
             ],
             "default": "standard",
-            "description": "`standard` (default) gives the highest quality. `fast` returns a 768p video in a fraction of the time. Both speeds cost the same."
+            "description": "`standard` (default) gives the highest quality and takes 60-90s. `fast` returns a 768p video in about 15s. Both speeds cost the same."
           }
         }
       },
