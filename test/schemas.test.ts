@@ -56,6 +56,16 @@ describe('current input contract', () => {
       assert.equal(setAtmosphereSchema.safeParse({ image: PNG_DATA_URI, sceneType: 'exterior', ...extra }).success, true);
     }
   });
+  it('accepts webp, jpg and png on the atmosphere and texture tools and sends no format by default', () => {
+    const atmosphere = { image: PNG_DATA_URI, sceneType: 'exterior', weather: 'fog' };
+    const textures = { image: PNG_DATA_URI, mask: PNG_DATA_URI, prompt: 'oak' };
+    for (const schema of [setAtmosphereSchema, changeTexturesSchema] as const) {
+      const base = schema === setAtmosphereSchema ? atmosphere : textures;
+      for (const outputFormat of ['webp', 'jpg', 'png']) assert.equal(schema.safeParse({ ...base, outputFormat }).success, true);
+      assert.equal(schema.safeParse({ ...base, outputFormat: 'avif' }).success, false);
+      assert.deepEqual(schema.parse(base), base);
+    }
+  });
   it('accepts PNG at 4K and upstream defaults without injecting optional fields', () => {
     assert.equal(upscaleSchema.safeParse({ image: PNG_DATA_URI, targetResolution: '4k', outputFormat: 'png' }).success, true);
     assert.deepEqual(upscaleSchema.parse({ image: PNG_DATA_URI }), { image: PNG_DATA_URI });
