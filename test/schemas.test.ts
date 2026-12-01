@@ -59,8 +59,7 @@ describe('current input contract', () => {
   it('accepts webp, jpg and png on the atmosphere and texture tools and sends no format by default', () => {
     const atmosphere = { image: PNG_DATA_URI, sceneType: 'exterior', weather: 'fog' };
     const textures = { image: PNG_DATA_URI, mask: PNG_DATA_URI, prompt: 'oak' };
-    for (const schema of [setAtmosphereSchema, changeTexturesSchema] as const) {
-      const base = schema === setAtmosphereSchema ? atmosphere : textures;
+    for (const [schema, base] of [[setAtmosphereSchema, atmosphere], [changeTexturesSchema, textures]] as const) {
       for (const outputFormat of ['webp', 'jpg', 'png']) assert.equal(schema.safeParse({ ...base, outputFormat }).success, true);
       assert.equal(schema.safeParse({ ...base, outputFormat: 'avif' }).success, false);
       assert.deepEqual(schema.parse(base), base);

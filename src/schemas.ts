@@ -18,10 +18,7 @@ const textToImageFormat = z
   .enum(['png', 'jpg', 'webp'])
   .describe('Output image format: png, jpg, or webp (avif is not supported for text-to-image).');
 
-const editFormat = z
-  .enum(['webp', 'jpg', 'png'])
-  .optional()
-  .describe('Output image format. Defaults to webp if omitted.');
+const editFormat = textToImageFormat.optional().describe('Output image format. Defaults to webp if omitted.');
 
 const prompt = z.string();
 const negativePrompt = z
