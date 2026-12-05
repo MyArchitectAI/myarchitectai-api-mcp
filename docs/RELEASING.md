@@ -27,6 +27,13 @@ npm run release:tag          # pushes vX.Y.Z → release.yml publishes to npm vi
 
 `release.yml` (npm Trusted Publishing) does the actual publish when the `vX.Y.Z` tag lands.
 
+`changeset:version` also syncs `server.json` to the new version. After npm publishes, update the [MCP Registry](https://registry.modelcontextprotocol.io) entry (`com.myarchitectai/mcp`, DNS-verified on myarchitectai.com):
+
+```bash
+mcp-publisher login dns --domain myarchitectai.com --private-key <ed25519 private key hex>
+mcp-publisher publish
+```
+
 ## Optional: automate the version step
 
 The `npm run changeset:version` + commit step above can be replaced by an auto-maintained **"Version Packages" PR** (the standard [`changesets/action`](https://github.com/changesets/action)). That requires a **MyArchitectAI org owner** to enable _Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests"_ — currently **disabled at the org level**, so the workflow is intentionally omitted. Once it's enabled, the release workflow can be added.

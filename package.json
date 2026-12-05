@@ -48,7 +48,7 @@
     "smoke:remote": "node scripts/smoke-remote.mjs",
     "prepublishOnly": "npm run build",
     "changeset": "changeset",
-    "changeset:version": "changeset version",
+    "changeset:version": "changeset version && node scripts/sync-server-json.mjs",
     "release:tag": "git tag \"v$npm_package_version\" && git push origin \"v$npm_package_version\"",
     "api:check": "node scripts/api-contract.mjs",
     "api:check:live": "node scripts/api-contract.mjs --live",
