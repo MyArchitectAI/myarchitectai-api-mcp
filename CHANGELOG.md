@@ -1,5 +1,11 @@
 # @myarchitectai/mcp
 
+## 1.3.1
+
+### Patch Changes
+
+- afc182c: Add `mcpName` and a `server.json` so the server can be listed in the official MCP Registry as `com.myarchitectai/mcp`.
+
 ## 1.3.0
 
 ### Minor Changes
