@@ -122,10 +122,10 @@ export class UpstreamError extends MyArchitectAIError {
   }
 }
 
-/** Transport-level failure (DNS, connection reset, etc.). Retryable. */
+/** Transport-level failure (DNS, connection reset, etc.). Retryable unless told otherwise. */
 export class NetworkError extends MyArchitectAIError {
-  constructor(message: string, cause?: unknown) {
-    super(message, { kind: 'network', retryable: true, cause });
+  constructor(message: string, cause?: unknown, options: { retryable?: boolean } = {}) {
+    super(message, { kind: 'network', retryable: options.retryable ?? true, cause });
   }
 }
 

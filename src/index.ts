@@ -24,7 +24,11 @@ function log(message: string): void {
 async function main(): Promise<void> {
   const config = loadConfig();
   const client = new MyArchitectAIClient(config);
-  const media = new MediaService({ timeoutMs: config.timeoutMs, maxBytes: config.maxPreviewBytes });
+  const media = new MediaService({
+    timeoutMs: config.timeoutMs,
+    maxBytes: config.maxPreviewBytes,
+    maxSaveBytes: config.maxSaveBytes,
+  });
   const session = new SessionStore(config.stateFile);
   await session.init();
 

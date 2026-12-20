@@ -111,6 +111,7 @@ docker run -i -e MYARCHITECTAI_API_KEY=your-api-key myarchitectai-mcp
 | `MYARCHITECTAI_MAX_RETRIES` | no | `2` | Safe retries inside the total timeout, 0 disables (0–10). |
 | `MYARCHITECTAI_DOWNLOAD_DIR` | no | `renders` | Directory `save_image` writes to. |
 | `MYARCHITECTAI_MAX_PREVIEW_BYTES` | no | `5000000` | Max bytes `preview_image` embeds inline before falling back to a URL. |
+| `MYARCHITECTAI_MAX_SAVE_BYTES` | no | `50000000` | Max bytes `save_image` downloads from a URL (1024–500000000). |
 | `MYARCHITECTAI_STATE_FILE` | no | — | Optional path to persist generation history across restarts. |
 
 Stdio requests have a 64 MiB buffer limit, enough for the base64 representation of the largest supported inline preview (50,000,000 image bytes). For larger source images, `preview_image` and `save_image` accept a local file path or HTTPS URL. Clients requesting large inline previews must also allow the corresponding response size; otherwise keep `MYARCHITECTAI_MAX_PREVIEW_BYTES` within the client's response limit. Tool arguments are limited to 10,000 object members and array elements before schema validation. Hosted requests retain their separate 1,000,000-byte default body limit.

@@ -18,6 +18,7 @@ const baseConfig: Config = {
   maxRetries: 2,
   downloadDir: 'renders',
   maxPreviewBytes: 5_000_000,
+  maxSaveBytes: 50_000_000,
   stateFile: undefined,
 };
 

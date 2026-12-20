@@ -35,12 +35,14 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_DOWNLOAD_DIR = 'renders';
 const DEFAULT_MAX_PREVIEW_BYTES = 5_000_000;
+const DEFAULT_MAX_SAVE_BYTES = 50_000_000;
 
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_RETRIES = 10;
 const MIN_PREVIEW_BYTES = 1_024;
 const MAX_PREVIEW_BYTES = 50_000_000;
+const MAX_SAVE_BYTES = 500_000_000;
 
 export interface Config {
   /** API key sent as the `x-api-key` header. */
@@ -55,6 +57,8 @@ export interface Config {
   downloadDir: string;
   /** Max bytes to embed inline in `preview_image` before falling back to a URL. */
   maxPreviewBytes: number;
+  /** Max bytes `save_image` downloads from a URL. */
+  maxSaveBytes: number;
   /** Optional path to persist session generation history across restarts. */
   stateFile: string | undefined;
 }
@@ -94,6 +98,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       fallback: DEFAULT_MAX_PREVIEW_BYTES,
       min: MIN_PREVIEW_BYTES,
       max: MAX_PREVIEW_BYTES,
+    }),
+    maxSaveBytes: parseBoundedInt(env.MYARCHITECTAI_MAX_SAVE_BYTES, {
+      name: 'MYARCHITECTAI_MAX_SAVE_BYTES',
+      fallback: DEFAULT_MAX_SAVE_BYTES,
+      min: MIN_PREVIEW_BYTES,
+      max: MAX_SAVE_BYTES,
     }),
     stateFile: env.MYARCHITECTAI_STATE_FILE?.trim() || undefined,
   };
