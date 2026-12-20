@@ -12,7 +12,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { apiKeyFingerprint, type Config } from './config.js';
 import type { ApiClient, GenerationResult } from './client.js';
-import { browserTarget, classifyImageInput, describeSource, MediaService, openInBrowser } from './media.js';
+import { assertLocalDir, browserTarget, classifyImageInput, describeSource, MediaService, openInBrowser } from './media.js';
 import type { SessionStore } from './session.js';
 import { isSafetyErrorCode, MyArchitectAIError, safetyErrorMessage } from './errors.js';
 import {
@@ -233,6 +233,7 @@ function registerQolTools(server: McpServer, deps: StdioToolDeps): void {
     },
     async ({ url, filename, dir }) => {
       try {
+        if (dir !== undefined) assertLocalDir(dir);
         const saved = await deps.media.save(url, {
           dir: dir ?? deps.config.downloadDir,
           ...(filename !== undefined ? { filename } : {}),

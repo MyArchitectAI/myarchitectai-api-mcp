@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import type { FetchLike } from '../src/client.js';
 import { NetworkError, RequestError, TimeoutError } from '../src/errors.js';
 import {
+  assertLocalDir,
   assertSafeUrl,
   browserTarget,
   describeSource,
@@ -298,6 +299,23 @@ describe('resolveLocalPath', () => {
 
   it('rejects unsupported URL schemes', () => {
     assert.throws(() => resolveLocalPath('ftp://example.com/x.png'), RequestError);
+  });
+
+  it('refuses a network (UNC) folder to save into', () => {
+    for (const dir of ['\\\\host\\drop', '//host/drop']) {
+      assert.throws(() => assertLocalDir(dir), /network \(UNC\) folder is not supported/, dir);
+    }
+    assert.doesNotThrow(() => assertLocalDir('renders'));
+    assert.doesNotThrow(() => assertLocalDir(tmpdir()));
+  });
+
+  it('rejects network (UNC) paths in every spelling', () => {
+    for (const raw of ['\\\\host\\share\\x.png', '//host/share/x.png', 'file://host/share/x.png', 'FILE://host/x.png']) {
+      assert.throws(() => resolveLocalPath(raw), /Network \(UNC\) paths are not supported/, raw);
+      assert.throws(() => browserTarget(raw), RequestError, raw);
+    }
+    const local = path.resolve('/tmp/x.png'); // C:\tmp\x.png on Windows
+    assert.equal(resolveLocalPath(pathToFileURL(local).href.replace('file://', 'file://localhost')), local);
   });
 });
 

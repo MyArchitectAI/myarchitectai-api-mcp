@@ -506,11 +506,17 @@ function mimeFromPath(filePath: string): string {
 /** Resolve a local input (absolute, relative, `~`, or `file://`) to an absolute path. */
 export function resolveLocalPath(raw: string): string {
   if (/^file:\/\//i.test(raw)) {
+    const host = URL.canParse(raw) ? new URL(raw).hostname : '';
+    // The URL parser already turns file://localhost/ into an empty host.
+    if (host !== '') throw networkPathError(raw);
+    let resolved: string;
     try {
-      return fileURLToPath(raw);
+      resolved = fileURLToPath(raw);
     } catch {
       throw new RequestError(`Invalid file:// URL: ${raw}`);
     }
+    if (isNetworkPath(resolved)) throw networkPathError(raw);
+    return resolved;
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
     throw new RequestError(
@@ -518,7 +524,26 @@ export function resolveLocalPath(raw: string): string {
     );
   }
   const expanded = raw === '~' || raw.startsWith('~/') ? path.join(homedir(), raw.slice(1)) : raw;
-  return path.resolve(expanded);
+  const resolved = path.resolve(expanded);
+  if (isNetworkPath(raw) || isNetworkPath(resolved)) throw networkPathError(raw);
+  return resolved;
+}
+
+// On Windows, reading \\host\share\x.png or opening file://host/share/x.png connects over SMB
+// and can send the user's Windows (NTLM) credentials to that host.
+function isNetworkPath(p: string): boolean {
+  return /^[\\/]{2}/.test(p);
+}
+
+/** Refuses a save folder on a network share. For folders the agent names, not the user's own configuration. */
+export function assertLocalDir(dir: string): void {
+  if (isNetworkPath(dir) || isNetworkPath(path.resolve(dir))) {
+    throw new RequestError(`Saving to a network (UNC) folder is not supported: ${dir}. Choose a local folder.`);
+  }
+}
+
+function networkPathError(raw: string): RequestError {
+  return new RequestError(`Network (UNC) paths are not supported: ${raw}. Copy the image to a local folder first.`);
 }
 
 /** Decode a `data:[<mime>][;base64],<payload>` URI into bytes + mime type. */
