@@ -55,13 +55,15 @@ const systemLookup: HostLookup = async (hostname) =>
   (await dnsLookup(hostname, { all: true, verbatim: true })).map(({ address }) => address);
 
 const MAX_REDIRECTS = 5;
-const MAX_SAVE_BYTES = 50_000_000;
+const DEFAULT_MAX_SAVE_BYTES = 50_000_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export class MediaService {
   readonly #fetch: FetchLike;
   readonly #lookup: HostLookup;
   readonly #env: NodeJS.ProcessEnv;
+  readonly #execArgv: readonly string[];
+  readonly #maxSaveBytes: number;
   readonly #timeoutMs: number;
   readonly #maxDurationMs: number;
   readonly #maxBytes: number;
@@ -74,10 +76,15 @@ export class MediaService {
     fetchImpl?: FetchLike;
     lookup?: HostLookup;
     env?: NodeJS.ProcessEnv;
+    execArgv?: readonly string[];
+    /** Largest image `save()` downloads. Defaults to 50 MB. */
+    maxSaveBytes?: number;
   }) {
     this.#fetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#lookup = opts.lookup ?? systemLookup;
     this.#env = opts.env ?? process.env;
+    this.#execArgv = opts.execArgv ?? process.execArgv;
+    this.#maxSaveBytes = opts.maxSaveBytes ?? DEFAULT_MAX_SAVE_BYTES;
     this.#timeoutMs = opts.timeoutMs;
     this.#maxDurationMs = opts.maxDurationMs ?? Math.max(10 * opts.timeoutMs, 600_000);
     this.#maxBytes = opts.maxBytes;
@@ -139,15 +146,11 @@ export class MediaService {
         await response.body?.cancel();
         throw new RequestError(`URL did not return an image (content-type: ${contentType}): ${rawInput}`);
       }
-      const declared = Number(response.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > this.#maxBytes) {
-        await response.body?.cancel();
-        return { tooLarge: true, bytes: declared, mimeType: contentType };
+      const body = await readCapped(response, this.#maxBytes, read);
+      if ('tooLarge' in body) {
+        return { tooLarge: true, bytes: body.tooLarge, mimeType: contentType };
       }
-      const bytes = await readCapped(response, this.#maxBytes, read);
-      if (bytes === null) {
-        return { tooLarge: true, bytes: null, mimeType: contentType };
-      }
+      const { bytes } = body;
       return {
         tooLarge: false,
         mimeType: contentType ?? 'application/octet-stream',
@@ -181,11 +184,12 @@ export class MediaService {
         if (ct !== null && !isImageMime(ct)) {
           throw new RequestError(`URL did not return an image (content-type: ${ct}): ${rawInput}`);
         }
-        const bytes = await readCapped(response, MAX_SAVE_BYTES, read);
-        if (bytes === null) {
-          throw new RequestError(`Image is larger than the ${MAX_SAVE_BYTES / 1_000_000} MB download limit: ${rawInput}`);
+        const body = await readCapped(response, this.#maxSaveBytes, read);
+        if ('tooLarge' in body) {
+          const limit = this.#maxSaveBytes % 1_000_000 === 0 ? `${this.#maxSaveBytes / 1_000_000} MB` : `${this.#maxSaveBytes} bytes`;
+          throw new RequestError(`Image is larger than the ${limit} save limit (MYARCHITECTAI_MAX_SAVE_BYTES): ${rawInput}`);
         }
-        return { mimeType: ct ?? 'application/octet-stream', buffer: Buffer.from(bytes) };
+        return { mimeType: ct ?? 'application/octet-stream', buffer: Buffer.from(body.bytes) };
       }));
       nameHint = filenameFromUrl(rawInput);
     } else {
@@ -222,9 +226,9 @@ export class MediaService {
   ): Promise<T> {
     let url = assertSafeUrl(rawUrl);
     const controller = new AbortController();
-    let expired: 'headers' | 'idle' | 'total' | null = null;
+    const state: { expired: 'headers' | 'idle' | 'total' | null } = { expired: null };
     const expire = (why: 'headers' | 'idle' | 'total') => (): void => {
-      expired = why;
+      state.expired = why;
       controller.abort();
     };
     let timer = setTimeout(expire('headers'), this.#timeoutMs);
@@ -257,9 +261,9 @@ export class MediaService {
       if (err instanceof MyArchitectAIError) throw err;
       if (err instanceof Error && err.name === 'AbortError') {
         throw new TimeoutError(
-          expired === 'idle'
+          state.expired === 'idle'
             ? `Request to ${rawUrl} stopped: no data received for ${this.#timeoutMs} ms.`
-            : expired === 'total'
+            : state.expired === 'total'
               ? `Request to ${rawUrl} timed out: the download took longer than ${this.#maxDurationMs} ms.`
               : `Request to ${rawUrl} timed out after ${this.#timeoutMs} ms.`,
         );
@@ -272,11 +276,19 @@ export class MediaService {
   }
 
   // The fetch resolves the name again, so a DNS rebind between the two lookups is not covered.
-  // Through a proxy the proxy resolves the name, so a local lookup would only fail or mislead.
   async #assertPublicAddresses(url: URL): Promise<void> {
     const host = url.hostname.replace(/^\[|\]$/g, '');
-    if (isIP(host) !== 0 || usesEnvProxy(url, this.#env)) return;
-    for (const address of await this.#lookup(host)) {
+    if (isIP(host) !== 0) return;
+    let addresses: string[];
+    try {
+      addresses = await this.#lookup(host);
+    } catch (err) {
+      // Behind an env proxy the proxy resolves the name, so a machine without outside DNS can still
+      // fetch. Only a failed lookup is excused: a private answer is refused, proxy or not.
+      if (usesEnvProxy(url, this.#env, this.#execArgv)) return;
+      throw err;
+    }
+    for (const address of addresses) {
       if (isPrivateHost(address) && !FAKE_IP.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4')) {
         throw new RequestError(`Refusing to fetch ${host}: it resolves to a local/private address (${address})`);
       }
@@ -285,8 +297,12 @@ export class MediaService {
 }
 
 /** True when Node's fetch sends this URL through an env-configured HTTP(S) proxy (NODE_USE_ENV_PROXY). */
-export function usesEnvProxy(url: URL, env: NodeJS.ProcessEnv = process.env): boolean {
-  const flags = [...process.execArgv, ...(env.NODE_OPTIONS ?? '').split(/\s+/)];
+export function usesEnvProxy(
+  url: URL,
+  env: NodeJS.ProcessEnv = process.env,
+  execArgv: readonly string[] = process.execArgv,
+): boolean {
+  const flags = [...execArgv, ...(env.NODE_OPTIONS ?? '').split(/\s+/)];
   if (env.NODE_USE_ENV_PROXY !== '1' && !flags.includes('--use-env-proxy')) return false;
   const proxy = url.protocol === 'https:' ? env.https_proxy || env.HTTPS_PROXY : env.http_proxy || env.HTTP_PROXY;
   if (!proxy) return false;
@@ -300,10 +316,17 @@ export function usesEnvProxy(url: URL, env: NodeJS.ProcessEnv = process.env): bo
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const onAbort = (): void => reject(new DOMException('The operation was aborted.', 'AbortError'));
-    if (signal.aborted) return onAbort();
+    const onAbort = (): void => {
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
     signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+    });
   });
 }
 
@@ -312,12 +335,17 @@ interface BodyRead {
   progress: () => void;
 }
 
-/** The whole body, or null if its declared length or the bytes read pass `limit`. */
-async function readCapped(response: Response, limit: number, { signal, progress }: BodyRead): Promise<Uint8Array | null> {
-  if (response.body === null) return new Uint8Array(0);
-  if (Number(response.headers.get('content-length')) > limit) {
+/** The whole body, or `tooLarge` once it passes `limit`: the declared length, or null if none was given. */
+async function readCapped(
+  response: Response,
+  limit: number,
+  { signal, progress }: BodyRead,
+): Promise<{ bytes: Uint8Array } | { tooLarge: number | null }> {
+  if (response.body === null) return { bytes: new Uint8Array(0) };
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > limit) {
     await response.body.cancel();
-    return null;
+    return { tooLarge: declared };
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -325,10 +353,10 @@ async function readCapped(response: Response, limit: number, { signal, progress 
   try {
     for (;;) {
       const { done, value } = await abortable(reader.read(), signal);
-      if (done) return Buffer.concat(chunks, total);
+      if (done) return { bytes: Buffer.concat(chunks, total) };
       progress();
       total += value.byteLength;
-      if (total > limit) return null;
+      if (total > limit) return { tooLarge: null };
       chunks.push(value);
     }
   } finally {
@@ -468,10 +496,12 @@ function embeddedIPv4(ipv6: string): string | null {
 
 function expandIPv6(ipv6: string): number[] {
   // The URL parser rewrites a dotted IPv4 tail as hex, leaving only hex groups and at most one "::".
-  const [head = '', tail] = new URL(`http://[${ipv6}]`).hostname.slice(1, -1).split('::');
-  const left = head === '' ? [] : head.split(':');
-  const right = tail === undefined || tail === '' ? [] : tail.split(':');
-  const zeros = tail === undefined ? [] : Array<string>(8 - left.length - right.length).fill('0');
+  const hex = new URL(`http://[${ipv6}]`).hostname.slice(1, -1);
+  const gap = hex.indexOf('::');
+  const groups = (part: string): string[] => (part === '' ? [] : part.split(':'));
+  const left = groups(gap === -1 ? hex : hex.slice(0, gap));
+  const right = gap === -1 ? [] : groups(hex.slice(gap + 2));
+  const zeros = gap === -1 ? [] : Array<string>(8 - left.length - right.length).fill('0');
   return [...left, ...zeros, ...right].map((x) => parseInt(x, 16));
 }
 
@@ -504,7 +534,7 @@ function mimeFromPath(filePath: string): string {
 }
 
 /** Resolve a local input (absolute, relative, `~`, or `file://`) to an absolute path. */
-export function resolveLocalPath(raw: string): string {
+export function resolveLocalPath(raw: string, platform: NodeJS.Platform = process.platform): string {
   if (/^file:\/\//i.test(raw)) {
     const host = URL.canParse(raw) ? new URL(raw).hostname : '';
     // The URL parser already turns file://localhost/ into an empty host.
@@ -515,7 +545,7 @@ export function resolveLocalPath(raw: string): string {
     } catch {
       throw new RequestError(`Invalid file:// URL: ${raw}`);
     }
-    if (isNetworkPath(resolved)) throw networkPathError(raw);
+    if (isNetworkPath(resolved, platform)) throw networkPathError(raw);
     return resolved;
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
@@ -525,19 +555,22 @@ export function resolveLocalPath(raw: string): string {
   }
   const expanded = raw === '~' || raw.startsWith('~/') ? path.join(homedir(), raw.slice(1)) : raw;
   const resolved = path.resolve(expanded);
-  if (isNetworkPath(raw) || isNetworkPath(resolved)) throw networkPathError(raw);
+  if (isNetworkPath(raw, platform) || isNetworkPath(resolved, platform)) throw networkPathError(raw);
   return resolved;
 }
 
 // On Windows, reading \\host\share\x.png or opening file://host/share/x.png connects over SMB
 // and can send the user's Windows (NTLM) credentials to that host.
-function isNetworkPath(p: string): boolean {
-  return /^[\\/]{2}/.test(p);
+// Only on Windows: elsewhere //x is an ordinary local path. \\?\C:\… and \\.\… are local device paths
+// there, but \\?\UNC\… is a share again.
+function isNetworkPath(p: string, platform: NodeJS.Platform): boolean {
+  if (platform !== 'win32' || !/^[\\/]{2}/.test(p)) return false;
+  return !/^[\\/]{2}[?.][\\/]/.test(p) || /^[\\/]{2}[?.][\\/]unc[\\/]/i.test(p);
 }
 
 /** Refuses a save folder on a network share. For folders the agent names, not the user's own configuration. */
-export function assertLocalDir(dir: string): void {
-  if (isNetworkPath(dir) || isNetworkPath(path.resolve(dir))) {
+export function assertLocalDir(dir: string, platform: NodeJS.Platform = process.platform): void {
+  if (isNetworkPath(dir, platform) || isNetworkPath(path.resolve(dir), platform)) {
     throw new RequestError(`Saving to a network (UNC) folder is not supported: ${dir}. Choose a local folder.`);
   }
 }

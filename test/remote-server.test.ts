@@ -19,6 +19,7 @@ const account = (subject: string): Config => ({
   maxRetries: 0,
   downloadDir: 'renders',
   maxPreviewBytes: 100_000,
+  maxSaveBytes: 50_000_000,
   stateFile: undefined,
 });
 

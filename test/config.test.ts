@@ -18,6 +18,7 @@ describe('loadConfig', () => {
     assert.equal(config.baseUrl, DEFAULT_BASE_URL);
     assert.equal(config.timeoutMs, 120_000);
     assert.equal(config.maxRetries, 2);
+    assert.equal(config.maxSaveBytes, 50_000_000);
   });
 
   it('trims surrounding whitespace from the key', () => {
@@ -51,9 +52,11 @@ describe('loadConfig', () => {
       MYARCHITECTAI_API_KEY: 'k',
       MYARCHITECTAI_TIMEOUT_MS: '5000',
       MYARCHITECTAI_MAX_RETRIES: '0',
+      MYARCHITECTAI_MAX_SAVE_BYTES: '200000000',
     });
     assert.equal(config.timeoutMs, 5000);
     assert.equal(config.maxRetries, 0);
+    assert.equal(config.maxSaveBytes, 200_000_000);
   });
 
   it('rejects out-of-range or non-integer overrides', () => {
@@ -62,6 +65,7 @@ describe('loadConfig', () => {
     assert.throws(() => loadConfig({ ...key, MYARCHITECTAI_TIMEOUT_MS: 'abc' }), ConfigError);
     assert.throws(() => loadConfig({ ...key, MYARCHITECTAI_MAX_RETRIES: '-1' }), ConfigError);
     assert.throws(() => loadConfig({ ...key, MYARCHITECTAI_MAX_RETRIES: '99' }), ConfigError);
+    assert.throws(() => loadConfig({ ...key, MYARCHITECTAI_MAX_SAVE_BYTES: '500000001' }), ConfigError);
   });
 });
 

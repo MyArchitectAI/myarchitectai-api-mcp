@@ -11,7 +11,7 @@ import { API_TOOL_ENDPOINTS, registerTools } from '../src/tools.js';
 
 const config: Config = {
   apiKey: 'synthetic-key', baseUrl: 'https://api.test/v1', timeoutMs: 1000,
-  maxRetries: 2, downloadDir: 'renders', maxPreviewBytes: 5_000_000, stateFile: undefined,
+  maxRetries: 2, downloadDir: 'renders', maxPreviewBytes: 5_000_000, maxSaveBytes: 50_000_000, stateFile: undefined,
 };
 const image = 'https://x/source.png';
 const tools: Array<{ name: Exclude<keyof typeof API_TOOL_ENDPOINTS, 'balance'>; args: Record<string, unknown> }> = [

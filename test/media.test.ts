@@ -301,21 +301,33 @@ describe('resolveLocalPath', () => {
     assert.throws(() => resolveLocalPath('ftp://example.com/x.png'), RequestError);
   });
 
-  it('refuses a network (UNC) folder to save into', () => {
-    for (const dir of ['\\\\host\\drop', '//host/drop']) {
-      assert.throws(() => assertLocalDir(dir), /network \(UNC\) folder is not supported/, dir);
+  it('refuses a network (UNC) folder to save into on Windows', () => {
+    for (const dir of ['\\\\host\\drop', '//host/drop', '\\\\?\\UNC\\host\\drop']) {
+      assert.throws(() => assertLocalDir(dir, 'win32'), /network \(UNC\) folder is not supported/, dir);
     }
-    assert.doesNotThrow(() => assertLocalDir('renders'));
+    assert.doesNotThrow(() => assertLocalDir('renders', 'win32'));
+    assert.doesNotThrow(() => assertLocalDir('//host/drop', 'linux'));
     assert.doesNotThrow(() => assertLocalDir(tmpdir()));
   });
 
-  it('rejects network (UNC) paths in every spelling', () => {
-    for (const raw of ['\\\\host\\share\\x.png', '//host/share/x.png', 'file://host/share/x.png', 'FILE://host/x.png']) {
+  it('rejects network (UNC) paths on Windows in every spelling', () => {
+    for (const raw of ['\\\\host\\share\\x.png', '//host/share/x.png', '\\\\?\\UNC\\host\\share\\x.png', '//./UNC/host/x.png']) {
+      assert.throws(() => resolveLocalPath(raw, 'win32'), /Network \(UNC\) paths are not supported/, raw);
+    }
+    for (const raw of ['file://host/share/x.png', 'FILE://host/x.png']) {
       assert.throws(() => resolveLocalPath(raw), /Network \(UNC\) paths are not supported/, raw);
       assert.throws(() => browserTarget(raw), RequestError, raw);
     }
-    const local = path.resolve('/tmp/x.png'); // C:\tmp\x.png on Windows
+    const local = path.resolve('/tmp/x.png'); // C:\\tmp\\x.png on Windows
     assert.equal(resolveLocalPath(pathToFileURL(local).href.replace('file://', 'file://localhost')), local);
+  });
+
+  it('keeps local device paths on Windows and // paths elsewhere', () => {
+    for (const raw of ['\\\\?\\C:\\renders\\x.png', '\\\\.\\C:\\renders\\x.png']) {
+      assert.doesNotThrow(() => resolveLocalPath(raw, 'win32'), raw);
+    }
+    assert.equal(resolveLocalPath('//Users/me/x.png', 'linux'), path.resolve('//Users/me/x.png'));
+    assert.equal(resolveLocalPath('//Users/me/x.png', 'darwin'), path.resolve('//Users/me/x.png'));
   });
 });
 
@@ -518,33 +530,40 @@ describe('MediaService redirects and DNS', () => {
     await assert.rejects(media.fetchForPreview('http://198.18.0.42/a.png'), RequestError);
   });
 
-  it('skips the local lookup when an env proxy will resolve the name, except for NO_PROXY hosts', async () => {
+  it('excuses a failed lookup behind an env proxy, but never a private answer', async () => {
     const proxyEnv = { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://proxy.corp:8080' };
     const noDns: HostLookup = async () => {
       throw new Error('getaddrinfo ENOTFOUND cdn.example.com');
     };
-    const proxied = new MediaService({ ...options(async () => imageResponse(10), noDns), env: proxyEnv });
+    const fetchOk = async (): Promise<Response> => imageResponse(10);
+    const proxied = new MediaService({ ...options(fetchOk, noDns), env: proxyEnv, execArgv: [] });
     assert.equal((await proxied.fetchForPreview('https://cdn.example.com/a.png')).tooLarge, false);
 
-    const bypass = new MediaService({
-      ...options(async () => imageResponse(10), async () => ['10.0.0.5']),
-      env: { ...proxyEnv, NO_PROXY: 'localhost,.example.com' },
-    });
-    await assert.rejects(bypass.fetchForPreview('https://cdn.example.com/a.png'), /resolves to a local\/private address/);
+    const privateAnswer = new MediaService({ ...options(fetchOk, async () => ['10.0.0.5']), env: proxyEnv, execArgv: [] });
+    await assert.rejects(privateAnswer.fetchForPreview('https://cdn.example.com/a.png'), /resolves to a local\/private address/);
+
+    const bypass = new MediaService({ ...options(fetchOk, noDns), env: { ...proxyEnv, NO_PROXY: 'localhost,.example.com' }, execArgv: [] });
+    await assert.rejects(bypass.fetchForPreview('https://cdn.example.com/a.png'), NetworkError);
+
+    const noProxy = new MediaService({ ...options(fetchOk, noDns), env: {}, execArgv: [] });
+    await assert.rejects(noProxy.fetchForPreview('https://cdn.example.com/a.png'), NetworkError);
   });
 
-  it('detects when an env proxy applies', () => {
+  it('detects when an env proxy applies, from the env and flags it is given', () => {
     const url = new URL('https://cdn.example.com/a.png');
-    assert.equal(usesEnvProxy(url, { HTTPS_PROXY: 'http://p:1' }), false);
-    assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1' }), false);
-    assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1', https_proxy: 'http://p:1' }), true);
-    assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://p:1' }), false);
-    assert.equal(usesEnvProxy(url, { NODE_OPTIONS: '--use-env-proxy', HTTPS_PROXY: 'http://p:1' }), true);
+    const on = { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://p:1' };
+    const proxied = (env: NodeJS.ProcessEnv, execArgv: string[] = []): boolean => usesEnvProxy(url, env, execArgv);
+    assert.equal(proxied({ HTTPS_PROXY: 'http://p:1' }), false);
+    assert.equal(proxied({ HTTPS_PROXY: 'http://p:1' }, ['--use-env-proxy']), true);
+    assert.equal(proxied({ NODE_USE_ENV_PROXY: '1' }), false);
+    assert.equal(proxied({ NODE_USE_ENV_PROXY: '1', https_proxy: 'http://p:1' }), true);
+    assert.equal(proxied({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://p:1' }), false);
+    assert.equal(proxied({ NODE_OPTIONS: '--use-env-proxy', HTTPS_PROXY: 'http://p:1' }), true);
     for (const NO_PROXY of ['*', 'example.com', '.example.com', 'cdn.example.com:443', 'other.org, *.example.com']) {
-      assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://p:1', NO_PROXY }), false, NO_PROXY);
+      assert.equal(proxied({ ...on, NO_PROXY }), false, NO_PROXY);
     }
-    assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://p:1', NO_PROXY: 'ample.com' }), true);
-    assert.equal(usesEnvProxy(url, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://p:1', no_proxy: '', NO_PROXY: '*' }), false);
+    assert.equal(proxied({ ...on, NO_PROXY: 'ample.com' }), true);
+    assert.equal(proxied({ ...on, no_proxy: '', NO_PROXY: '*' }), false);
   });
 });
 
@@ -619,13 +638,23 @@ describe('MediaService body reads', () => {
       err instanceof TimeoutError && /took longer than 300 ms/.test(err.message));
   });
 
+  it('honours a configured save limit', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'mya-cap-'));
+    try {
+      const media = new MediaService({ ...options(async () => imageResponse(2_000)), maxSaveBytes: 1_500 });
+      await assert.rejects(media.save('https://cdn.example.com/a.png', { dir }), /larger than the 1500 bytes save limit/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses to save more than 50 MB, by declared length or by bytes read', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'mya-cap-'));
     try {
       const declared = new MediaService(options(async () => imageResponse(10, 'image/png', { 'content-length': '50000001' })));
-      await assert.rejects(declared.save('https://cdn.example.com/a.png', { dir }), /larger than the 50 MB download limit/);
+      await assert.rejects(declared.save('https://cdn.example.com/a.png', { dir }), /larger than the 50 MB save limit/);
       const read = new MediaService(options(async () => streamed(51, 1_000_000)));
-      await assert.rejects(read.save('https://cdn.example.com/a.png', { dir }), /larger than the 50 MB download limit/);
+      await assert.rejects(read.save('https://cdn.example.com/a.png', { dir }), /larger than the 50 MB save limit/);
       const fits = new MediaService(options(async () => streamed(3, 1_000_000)));
       assert.equal((await fits.save('https://cdn.example.com/a.png', { dir })).bytes, 3_000_000);
     } finally {
