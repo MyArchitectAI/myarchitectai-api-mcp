@@ -8,11 +8,11 @@
  * loopback/private addresses (which the remote API couldn't fetch anyway).
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { FetchLike } from './client.js';
 import { MyArchitectAIError, NetworkError, RequestError, TimeoutError, UpstreamError } from './errors.js';
 
@@ -197,22 +197,70 @@ export class MediaService {
 }
 
 /** True on macOS/Windows, or on Linux when an X11/Wayland display is present. */
-export function detectDisplay(): boolean {
-  if (process.platform === 'darwin' || process.platform === 'win32') return true;
-  return Boolean(process.env.DISPLAY ?? process.env.WAYLAND_DISPLAY);
+export function detectDisplay(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform === 'darwin' || platform === 'win32') return true;
+  return Boolean(env.DISPLAY ?? env.WAYLAND_DISPLAY);
 }
 
-/** Best-effort: open a URL/path in the default browser. Returns false if no display or on error. */
-export function openInBrowser(target: string): boolean {
-  if (!detectDisplay()) return false;
-  const [command, args] =
-    process.platform === 'darwin'
-      ? (['open', [target]] as const)
-      : process.platform === 'win32'
-        ? (['cmd', ['/c', 'start', '', target]] as const)
-        : (['xdg-open', [target]] as const);
+export type Spawner = (
+  command: string,
+  args: string[],
+  options: SpawnOptions,
+) => { on(event: 'error', listener: (err: Error) => void): unknown; unref(): void };
+
+export interface OpenerOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  spawn?: Spawner;
+}
+
+const OPENABLE_PROTOCOLS = new Set(['http:', 'https:', 'file:']);
+
+/**
+ * The URL to hand the OS opener for a preview input: a re-validated http(s)
+ * URL, or a `file://` URL for a local path. Throws for `data:` URIs.
+ */
+export function browserTarget(raw: string): URL {
+  switch (classifyImageInput(raw)) {
+    case 'http':
+      return assertSafeUrl(raw);
+    case 'path':
+      return pathToFileURL(resolveLocalPath(raw));
+    case 'data':
+      throw new RequestError('A data: URI cannot be opened in a browser.');
+  }
+}
+
+/** Best-effort: open a URL in the default browser. Returns false if no display or on error. */
+export function openInBrowser(target: URL, options: OpenerOptions = {}): boolean {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (!detectDisplay(platform, env)) return false;
+  const href = target.href;
+  if (!OPENABLE_PROTOCOLS.has(target.protocol)) return false;
   try {
-    const child = spawn(command, [...args], { detached: true, stdio: 'ignore' });
+    const [command, args]: [string, string[]] =
+      platform === 'darwin'
+        ? ['open', [href]]
+        : platform === 'win32'
+          // Never cmd.exe: it would parse & | ^ % in the URL as shell syntax.
+          // A plain path, not a percent-encoded file: URL, so non-ASCII folder names survive.
+          ? [path.win32.join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'rundll32.exe'), [
+            'url.dll,FileProtocolHandler',
+            target.protocol === 'file:' ? fileURLToPath(target, { windows: true }) : href,
+          ]]
+          : ['xdg-open', [href]];
+    // rundll32 hands FileProtocolHandler the rest of its command line as one string, so Node must not
+    // add quotes around a path with spaces. Neither a Windows path nor an encoded URL can contain a quote.
+    const child = (options.spawn ?? spawn)(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      ...(platform === 'win32' ? { windowsVerbatimArguments: true } : {}),
+    });
+    child.on('error', () => {});
     child.unref();
     return true;
   } catch {

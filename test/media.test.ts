@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import type { FetchLike } from '../src/client.js';
 import { RequestError } from '../src/errors.js';
-import { assertSafeUrl, describeSource, MediaService, resolveLocalPath } from '../src/media.js';
+import {
+  assertSafeUrl,
+  browserTarget,
+  describeSource,
+  MediaService,
+  openInBrowser,
+  resolveLocalPath,
+  type Spawner,
+} from '../src/media.js';
 
 function imageResponse(bytes: number, mimeType = 'image/png', headers: Record<string, string> = {}): Response {
   return new Response(new Uint8Array(bytes).fill(120), {
@@ -265,5 +274,88 @@ describe('resolveLocalPath', () => {
 
   it('rejects unsupported URL schemes', () => {
     assert.throws(() => resolveLocalPath('ftp://example.com/x.png'), RequestError);
+  });
+});
+
+/** Records every spawn instead of starting a process. */
+function recordingSpawner(): { spawn: Spawner; calls: { command: string; args: string[] }[]; verbatim: boolean[] } {
+  const calls: { command: string; args: string[] }[] = [];
+  const verbatim: boolean[] = [];
+  const spawn: Spawner = (command, args, options) => {
+    calls.push({ command, args });
+    verbatim.push(options.windowsVerbatimArguments === true);
+    return { on: () => undefined, unref: () => undefined };
+  };
+  return { spawn, calls, verbatim };
+}
+
+describe('browserTarget', () => {
+  it('re-serialises http(s) URLs and applies the SSRF guard', () => {
+    assert.equal(browserTarget('https://cdn.example.com/a b.png').href, 'https://cdn.example.com/a%20b.png');
+    assert.throws(() => browserTarget('http://127.0.0.1/a.png'), RequestError);
+  });
+
+  it('turns a local path into a file:// URL', () => {
+    assert.equal(browserTarget('~/My Renders/a.png').href, pathToFileURL(path.join(homedir(), 'My Renders/a.png')).href);
+  });
+
+  it('refuses data: URIs', () => {
+    assert.throws(() => browserTarget(PNG_DATA_URI), RequestError);
+  });
+});
+
+describe('openInBrowser', () => {
+  const winEnv = { SystemRoot: 'C:\\Windows' };
+
+  it('never routes a Windows URL through cmd.exe', () => {
+    const { spawn, calls } = recordingSpawner();
+    const target = browserTarget('https://attacker.example/x.png?a&calc.exe&%ProgramFiles:~10,1%|x^y');
+    assert.equal(openInBrowser(target, { platform: 'win32', env: winEnv, spawn }), true);
+    assert.deepEqual(calls, [
+      {
+        command: 'C:\\Windows\\System32\\rundll32.exe',
+        args: ['url.dll,FileProtocolHandler', 'https://attacker.example/x.png?a&calc.exe&%ProgramFiles:~10,1%|x^y'],
+      },
+    ]);
+    assert.ok(calls.every(({ command }) => !/cmd(\.exe)?$/i.test(command)));
+  });
+
+  it('opens local files on Windows by their plain, unquoted path, non-ASCII names included', () => {
+    const { spawn, calls, verbatim } = recordingSpawner();
+    const target = new URL('file:///C:/Users/%C5%BDeljko/Some%20One/render.png');
+    assert.equal(openInBrowser(target, { platform: 'win32', env: winEnv, spawn }), true);
+    assert.deepEqual(calls[0]?.args, ['url.dll,FileProtocolHandler', 'C:\\Users\\Željko\\Some One\\render.png']);
+    assert.deepEqual(verbatim, [true]);
+  });
+
+  it('reports false for a file: URL that is not a Windows path', () => {
+    const { spawn, calls } = recordingSpawner();
+    assert.equal(openInBrowser(new URL('file:///tmp/x.png'), { platform: 'win32', env: winEnv, spawn }), false);
+    assert.deepEqual(calls, []);
+  });
+
+  it('passes the normalised href to open and xdg-open', () => {
+    const mac = recordingSpawner();
+    openInBrowser(new URL('https://cdn.example.com/a.png'), { platform: 'darwin', spawn: mac.spawn });
+    assert.deepEqual(mac.calls, [{ command: 'open', args: ['https://cdn.example.com/a.png'] }]);
+
+    const linux = recordingSpawner();
+    openInBrowser(new URL('https://cdn.example.com/a.png'), { platform: 'linux', env: { DISPLAY: ':0' }, spawn: linux.spawn });
+    assert.deepEqual(linux.calls, [{ command: 'xdg-open', args: ['https://cdn.example.com/a.png'] }]);
+  });
+
+  it('opens nothing without a display or for other schemes', () => {
+    const { spawn, calls } = recordingSpawner();
+    assert.equal(openInBrowser(new URL('https://cdn.example.com/a.png'), { platform: 'linux', env: {}, spawn }), false);
+    assert.equal(openInBrowser(new URL('javascript:alert(1)'), { platform: 'win32', env: winEnv, spawn }), false);
+    assert.equal(openInBrowser(new URL('ms-settings:'), { platform: 'win32', env: winEnv, spawn }), false);
+    assert.deepEqual(calls, []);
+  });
+
+  it('reports false when spawn throws', () => {
+    const spawn: Spawner = () => {
+      throw new Error('ENOENT');
+    };
+    assert.equal(openInBrowser(new URL('https://cdn.example.com/a.png'), { platform: 'darwin', spawn }), false);
   });
 });
