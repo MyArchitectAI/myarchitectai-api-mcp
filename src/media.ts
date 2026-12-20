@@ -9,7 +9,9 @@
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,7 +29,8 @@ export interface UrlCheck {
 
 export type PreviewFetch =
   | { tooLarge: false; mimeType: string; bytes: number; base64: string }
-  | { tooLarge: true; bytes: number; mimeType: string | null };
+  /** `bytes` is null when the download passed the limit before its size was known. */
+  | { tooLarge: true; bytes: number | null; mimeType: string | null };
 
 export interface SavedImage {
   path: string;
@@ -45,14 +48,38 @@ const MIME_EXT: Record<string, string> = {
   'image/svg+xml': 'svg',
 };
 
+/** Resolves a hostname to every address it currently points at. */
+export type HostLookup = (hostname: string) => Promise<string[]>;
+
+const systemLookup: HostLookup = async (hostname) =>
+  (await dnsLookup(hostname, { all: true, verbatim: true })).map(({ address }) => address);
+
+const MAX_REDIRECTS = 5;
+const MAX_SAVE_BYTES = 50_000_000;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 export class MediaService {
   readonly #fetch: FetchLike;
+  readonly #lookup: HostLookup;
+  readonly #env: NodeJS.ProcessEnv;
   readonly #timeoutMs: number;
+  readonly #maxDurationMs: number;
   readonly #maxBytes: number;
 
-  constructor(opts: { timeoutMs: number; maxBytes: number; fetchImpl?: FetchLike }) {
+  constructor(opts: {
+    timeoutMs: number;
+    maxBytes: number;
+    /** Overall limit for one request, body included. Defaults to 10 × timeoutMs, and at least 10 minutes. */
+    maxDurationMs?: number;
+    fetchImpl?: FetchLike;
+    lookup?: HostLookup;
+    env?: NodeJS.ProcessEnv;
+  }) {
     this.#fetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.#lookup = opts.lookup ?? systemLookup;
+    this.#env = opts.env ?? process.env;
     this.#timeoutMs = opts.timeoutMs;
+    this.#maxDurationMs = opts.maxDurationMs ?? Math.max(10 * opts.timeoutMs, 600_000);
     this.#maxBytes = opts.maxBytes;
   }
 
@@ -60,7 +87,7 @@ export class MediaService {
   async check(rawUrl: string): Promise<UrlCheck> {
     let response: Response;
     try {
-      response = await this.#request(rawUrl, 'HEAD');
+      response = await this.#request(rawUrl, 'HEAD', async (r) => r);
     } catch (err) {
       if (err instanceof MyArchitectAIError && (err.kind === 'network' || err.kind === 'timeout')) {
         return { ok: false, status: 0, contentType: null, contentLength: null, isImage: false, reason: err.message };
@@ -98,33 +125,36 @@ export class MediaService {
       return { tooLarge: false, mimeType, bytes: bytes.byteLength, base64: bytes.toString('base64') };
     }
 
-    const response = await this.#request(rawInput, 'GET');
-    if (!response.ok) {
-      throw new UpstreamError(`Image fetch failed: HTTP ${response.status} for ${rawInput}`, {
-        status: response.status,
-        retryable: false,
-      });
-    }
-    const contentType = response.headers.get('content-type');
-    const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > this.#maxBytes) {
-      return { tooLarge: true, bytes: declared, mimeType: contentType };
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > this.#maxBytes) {
-      return { tooLarge: true, bytes: bytes.byteLength, mimeType: contentType };
-    }
-    // Reject only an explicit non-image type — consistent with save(), which
-    // tolerates a missing Content-Type (common on S3/object storage).
-    if (contentType !== null && !isImageMime(contentType)) {
-      throw new RequestError(`URL did not return an image (content-type: ${contentType}): ${rawInput}`);
-    }
-    return {
-      tooLarge: false,
-      mimeType: contentType ?? 'application/octet-stream',
-      bytes: bytes.byteLength,
-      base64: Buffer.from(bytes).toString('base64'),
-    };
+    return this.#request(rawInput, 'GET', async (response, read): Promise<PreviewFetch> => {
+      if (!response.ok) {
+        throw new UpstreamError(`Image fetch failed: HTTP ${response.status} for ${rawInput}`, {
+          status: response.status,
+          retryable: false,
+        });
+      }
+      // Reject only an explicit non-image type, before reading the body — consistent with
+      // save(), which tolerates a missing Content-Type (common on S3/object storage).
+      const contentType = response.headers.get('content-type');
+      if (contentType !== null && !isImageMime(contentType)) {
+        await response.body?.cancel();
+        throw new RequestError(`URL did not return an image (content-type: ${contentType}): ${rawInput}`);
+      }
+      const declared = Number(response.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > this.#maxBytes) {
+        await response.body?.cancel();
+        return { tooLarge: true, bytes: declared, mimeType: contentType };
+      }
+      const bytes = await readCapped(response, this.#maxBytes, read);
+      if (bytes === null) {
+        return { tooLarge: true, bytes: null, mimeType: contentType };
+      }
+      return {
+        tooLarge: false,
+        mimeType: contentType ?? 'application/octet-stream',
+        bytes: bytes.byteLength,
+        base64: Buffer.from(bytes).toString('base64'),
+      };
+    });
   }
 
   /**
@@ -138,21 +168,25 @@ export class MediaService {
     let buffer: Buffer;
     let nameHint: string;
     if (kind === 'http') {
-      const response = await this.#request(rawInput, 'GET');
-      if (!response.ok) {
-        throw new UpstreamError(`Image download failed: HTTP ${response.status} for ${rawInput}`, {
-          status: response.status,
-          retryable: false,
-        });
-      }
-      // Reject only an explicit non-image type — many image hosts (e.g. S3)
-      // omit Content-Type entirely, and we shouldn't refuse those.
-      const ct = response.headers.get('content-type');
-      if (ct !== null && !isImageMime(ct)) {
-        throw new RequestError(`URL did not return an image (content-type: ${ct}): ${rawInput}`);
-      }
-      mimeType = ct ?? 'application/octet-stream';
-      buffer = Buffer.from(new Uint8Array(await response.arrayBuffer()));
+      ({ mimeType, buffer } = await this.#request(rawInput, 'GET', async (response, read) => {
+        if (!response.ok) {
+          throw new UpstreamError(`Image download failed: HTTP ${response.status} for ${rawInput}`, {
+            status: response.status,
+            retryable: false,
+          });
+        }
+        // Reject only an explicit non-image type — many image hosts (e.g. S3)
+        // omit Content-Type entirely, and we shouldn't refuse those.
+        const ct = response.headers.get('content-type');
+        if (ct !== null && !isImageMime(ct)) {
+          throw new RequestError(`URL did not return an image (content-type: ${ct}): ${rawInput}`);
+        }
+        const bytes = await readCapped(response, MAX_SAVE_BYTES, read);
+        if (bytes === null) {
+          throw new RequestError(`Image is larger than the ${MAX_SAVE_BYTES / 1_000_000} MB download limit: ${rawInput}`);
+        }
+        return { mimeType: ct ?? 'application/octet-stream', buffer: Buffer.from(bytes) };
+      }));
       nameHint = filenameFromUrl(rawInput);
     } else {
       const loaded = await loadLocalOrDataImage(rawInput);
@@ -174,25 +208,131 @@ export class MediaService {
     return { path: dest, bytes: buffer.byteLength, mimeType };
   }
 
-  async #request(rawUrl: string, method: 'GET' | 'HEAD'): Promise<Response> {
-    const url = assertSafeUrl(rawUrl);
+  /**
+   * Fetches with every redirect hop run through the SSRF guard, and the addresses a hostname resolves to
+   * checked as far as a lookup ahead of the fetch can: see #assertPublicAddresses for what that misses.
+   * The timeout covers getting the headers. Once they arrive it restarts, and while `handle` reads the body
+   * it is an idle timeout, restarted by `progress()` on every chunk. `#maxDurationMs` caps the whole request,
+   * so a server that trickles bytes can't hold it open indefinitely either.
+   */
+  async #request<T>(
+    rawUrl: string,
+    method: 'GET' | 'HEAD',
+    handle: (response: Response, read: BodyRead) => Promise<T>,
+  ): Promise<T> {
+    let url = assertSafeUrl(rawUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    let expired: 'headers' | 'idle' | 'total' | null = null;
+    const expire = (why: 'headers' | 'idle' | 'total') => (): void => {
+      expired = why;
+      controller.abort();
+    };
+    let timer = setTimeout(expire('headers'), this.#timeoutMs);
+    const deadline = setTimeout(expire('total'), this.#maxDurationMs);
+    const progress = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(expire('idle'), this.#timeoutMs);
+    };
     try {
-      return await this.#fetch(url.toString(), {
-        method,
-        redirect: 'follow',
-        headers: { accept: 'image/*,*/*' },
-        signal: controller.signal,
-      });
+      for (let redirects = 0; ; redirects++) {
+        await abortable(this.#assertPublicAddresses(url), controller.signal);
+        const response = await this.#fetch(url.toString(), {
+          method,
+          redirect: 'manual',
+          headers: { accept: 'image/*,*/*' },
+          signal: controller.signal,
+        });
+        const location = response.headers.get('location');
+        if (!REDIRECT_STATUSES.has(response.status) || location === null) {
+          progress();
+          return await handle(response, { signal: controller.signal, progress });
+        }
+        await response.body?.cancel();
+        if (redirects === MAX_REDIRECTS) {
+          throw new NetworkError(`Too many redirects (over ${MAX_REDIRECTS}) fetching ${rawUrl}`, undefined, { retryable: false });
+        }
+        url = assertSafeUrl(URL.canParse(location, url.href) ? new URL(location, url).href : location);
+      }
     } catch (err) {
+      if (err instanceof MyArchitectAIError) throw err;
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new TimeoutError(`Request to ${rawUrl} timed out after ${this.#timeoutMs} ms.`);
+        throw new TimeoutError(
+          expired === 'idle'
+            ? `Request to ${rawUrl} stopped: no data received for ${this.#timeoutMs} ms.`
+            : expired === 'total'
+              ? `Request to ${rawUrl} timed out: the download took longer than ${this.#maxDurationMs} ms.`
+              : `Request to ${rawUrl} timed out after ${this.#timeoutMs} ms.`,
+        );
       }
       throw new NetworkError(`Network error fetching ${rawUrl}: ${err instanceof Error ? err.message : String(err)}`, err);
     } finally {
       clearTimeout(timer);
+      clearTimeout(deadline);
     }
+  }
+
+  // The fetch resolves the name again, so a DNS rebind between the two lookups is not covered.
+  // Through a proxy the proxy resolves the name, so a local lookup would only fail or mislead.
+  async #assertPublicAddresses(url: URL): Promise<void> {
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    if (isIP(host) !== 0 || usesEnvProxy(url, this.#env)) return;
+    for (const address of await this.#lookup(host)) {
+      if (isPrivateHost(address) && !FAKE_IP.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4')) {
+        throw new RequestError(`Refusing to fetch ${host}: it resolves to a local/private address (${address})`);
+      }
+    }
+  }
+}
+
+/** True when Node's fetch sends this URL through an env-configured HTTP(S) proxy (NODE_USE_ENV_PROXY). */
+export function usesEnvProxy(url: URL, env: NodeJS.ProcessEnv = process.env): boolean {
+  const flags = [...process.execArgv, ...(env.NODE_OPTIONS ?? '').split(/\s+/)];
+  if (env.NODE_USE_ENV_PROXY !== '1' && !flags.includes('--use-env-proxy')) return false;
+  const proxy = url.protocol === 'https:' ? env.https_proxy || env.HTTPS_PROXY : env.http_proxy || env.HTTP_PROXY;
+  if (!proxy) return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const bypassed = (env.no_proxy || env.NO_PROXY || '').split(/[\s,]+/).some((entry) => {
+    const name = entry.toLowerCase().replace(/^\*?\./, '').replace(/:\d+$/, '');
+    return entry === '*' || (name !== '' && (host === name || host.endsWith(`.${name}`)));
+  });
+  return !bypassed;
+}
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => reject(new DOMException('The operation was aborted.', 'AbortError'));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+interface BodyRead {
+  signal: AbortSignal;
+  progress: () => void;
+}
+
+/** The whole body, or null if its declared length or the bytes read pass `limit`. */
+async function readCapped(response: Response, limit: number, { signal, progress }: BodyRead): Promise<Uint8Array | null> {
+  if (response.body === null) return new Uint8Array(0);
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body.cancel();
+    return null;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await abortable(reader.read(), signal);
+      if (done) return Buffer.concat(chunks, total);
+      progress();
+      total += value.byteLength;
+      if (total > limit) return null;
+      chunks.push(value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -285,21 +425,54 @@ export function assertSafeUrl(raw: string): URL {
   return url;
 }
 
-function isPrivateHost(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  if (h === 'localhost') return true;
-  if (/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(h)) {
-    const parts = h.split('.').map((p) => Number(p));
-    const a = parts[0] ?? -1;
-    const b = parts[1] ?? -1;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    return false;
-  }
-  if (h === '::1' || h === '::') return true;
-  return h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd');
+// IPv4 rules also match the same address written as IPv4-mapped IPv6 (::ffff:a.b.c.d).
+const NON_PUBLIC = new BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3],
+] as const) {
+  NON_PUBLIC.addSubnet(network, prefix, 'ipv4');
+}
+// ::ffff:0:0:0/96 is IPv4-translated (RFC 2765), 64:ff9b:1::/48 local-use NAT64 and 2001::/32 Teredo:
+// none is a public image host.
+for (const [network, prefix] of [
+  ['::', 96], ['::ffff:0:0:0', 96], ['64:ff9b:1::', 48], ['2001::', 32], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+] as const) {
+  NON_PUBLIC.addSubnet(network, prefix, 'ipv6');
+}
+
+// Fake-ip proxies (Clash, Surge, sing-box) answer every DNS query with an address in 198.18.0.0/15 and
+// route it to the real host, so the range is allowed in DNS answers but not typed into a URL.
+const FAKE_IP = new BlockList();
+FAKE_IP.addSubnet('198.18.0.0', 15, 'ipv4');
+
+/** True for localhost names and loopback, private, link-local, CGNAT, multicast or reserved IPs. */
+export function isPrivateHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.$/, '').toLowerCase();
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  const family = isIP(h);
+  if (family === 0) return false;
+  if (family === 4) return NON_PUBLIC.check(h, 'ipv4');
+  const v4 = embeddedIPv4(h);
+  return NON_PUBLIC.check(h, 'ipv6') || (v4 !== null && NON_PUBLIC.check(v4, 'ipv4'));
+}
+
+/** The IPv4 address inside a NAT64 (64:ff9b::/96) or 6to4 (2002::/16) address, which can reach it. */
+function embeddedIPv4(ipv6: string): string | null {
+  const g = expandIPv6(ipv6);
+  const at = g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0) ? 6 : g[0] === 0x2002 ? 1 : -1;
+  if (at === -1) return null;
+  const [hi = 0, lo = 0] = g.slice(at, at + 2);
+  return [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff].join('.');
+}
+
+function expandIPv6(ipv6: string): number[] {
+  // The URL parser rewrites a dotted IPv4 tail as hex, leaving only hex groups and at most one "::".
+  const [head = '', tail] = new URL(`http://[${ipv6}]`).hostname.slice(1, -1).split('::');
+  const left = head === '' ? [] : head.split(':');
+  const right = tail === undefined || tail === '' ? [] : tail.split(':');
+  const zeros = tail === undefined ? [] : Array<string>(8 - left.length - right.length).fill('0');
+  return [...left, ...zeros, ...right].map((x) => parseInt(x, 16));
 }
 
 function isImageMime(contentType: string | null): boolean {

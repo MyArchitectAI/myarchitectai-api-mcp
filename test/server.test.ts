@@ -34,6 +34,7 @@ function buildServer(fetchImpl: FetchLike, mode: 'stdio' | 'remote' = 'stdio'): 
     timeoutMs: testConfig.timeoutMs,
     maxBytes: testConfig.maxPreviewBytes,
     fetchImpl,
+    lookup: async () => ['203.0.113.10'],
   });
   registerTools(server, { client, session, media, config: testConfig, mode });
   return server;

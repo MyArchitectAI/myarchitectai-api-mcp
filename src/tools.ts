@@ -198,8 +198,11 @@ function registerQolTools(server: McpServer, deps: StdioToolDeps): void {
           const tail = isDataUri
             ? ' The inline data URI is too large to display.'
             : `\nOpen it directly:\n${describeSource(url)}`;
+          const size = fetched.bytes === null
+            ? `over ${formatBytes(deps.config.maxPreviewBytes)}`
+            : formatBytes(fetched.bytes);
           return text(
-            `Image is ${formatBytes(fetched.bytes)} — too large to embed inline ` +
+            `Image is ${size} — too large to embed inline ` +
               `(limit ${formatBytes(deps.config.maxPreviewBytes)}).${tail}${note}`,
           );
         }
